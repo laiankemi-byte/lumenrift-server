@@ -168,7 +168,7 @@ function actionDamage(seat, act, counter) {
 
 // 返回 'ok' | 'lockbroken' | 'dead' | 'revived'
 function applyDamage(target, dmg) {
-  if (target.lock && target.hp > 10 && target.hp - dmg < 10) {
+  if (target.lock && target.hp - dmg < 10) {
     target.hp = 10;
     target.lock = false;
     return 'lockbroken';
