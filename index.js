@@ -224,9 +224,10 @@ function resolveBattle(room, a, b) {
       if (h.target.hp <= 0) continue;
       const res = applyDamage(h.target, h.dmg);
       events.push({ seat: h.target.seat, dmg: h.dmg, res, hp: h.target.hp });
-      if (res === 'lockbroken' || res === 'dead') {
+      // 锁血只破一次，不结束战斗；HP 归零（且没有 coin 换血机会）才淘汰
+      if (res === 'dead') {
         loser = h.target; winner = h.target === a ? b : a;
-        reason = res === 'dead' ? 'dead' : 'lock';
+        reason = 'dead';
       }
     }
     rounds.push({
@@ -246,11 +247,14 @@ function resolveBattle(room, a, b) {
 
   const deadSeats = [];
   for (const s of [a, b]) {
-    if (s.hp <= 0 || s.coins <= 0) {
+    if (s.hp <= 0) {
       s.alive = false;
       s.hp = 0;
       deadSeats.push(s.seat);
-      // 死在战斗里：coin 已押注，不产生地图遗产
+      s.book = null;              // 魔法书消失
+      s.skills = [];
+      dropLoot(s);                // 原地只留剩下的 coin
+      if (room) sendTo(room, { t: 'died', seat: s.seat, name: s.name, mapId: s.mapId, x: s.x, y: s.y, coins: 0 });
     } else {
       s.hp = Math.min(s.maxHp, s.hp + 5);
       s.qi = Math.min(100, s.qi + 25);
@@ -286,6 +290,8 @@ function dropLoot(seat) {
 function dieOutsideBattle(seat) {
   seat.alive = false;
   seat.hp = 0;
+  seat.book = null;
+  seat.skills = [];
   dropLoot(seat);
   const room = roomOf(seat);
   if (room) sendTo(room, { t: 'died', seat: seat.seat, name: seat.name, mapId: seat.mapId, x: seat.x, y: seat.y });
@@ -505,7 +511,7 @@ server.on('upgrade', (req, socket) => {
     host: room.hostId === user.id,
     started: room.started,
     prepMap: room.prepMap,
-    you: { seat: seat.seat, name: seat.name, book: seat.book, mapId: seat.mapId, x: seat.x, y: seat.y, hp: seat.hp, coins: seat.coins },
+    you: { seat: seat.seat, userId: user.id, name: seat.name, book: seat.book, bookIndex: seat.bookIndex, skills: (seat.skills || []).map(s => s.name), mapId: seat.mapId, x: seat.x, y: seat.y, hp: seat.hp, coins: seat.coins },
     roster: roster(room),
   });
   sendTo(room, { t: 'roster', roomId: room.id, hostId: room.hostId, roster: roster(room) }, seat);
