@@ -73,7 +73,7 @@ function auth(req) {
 async function saveBattle(row) {
   if (!SUPABASE_URL || !SUPABASE_KEY) return;
   try {
-    await fetch(SUPABASE_URL + '/rest/v1/battles', {
+    const r = await fetch(SUPABASE_URL + '/rest/v1/battles', {
       method: 'POST',
       headers: {
         'apikey': SUPABASE_KEY,
@@ -83,6 +83,13 @@ async function saveBattle(row) {
       },
       body: JSON.stringify(row),
     });
+    if (!r.ok) {
+      const txt = await r.text();
+      LAST_SAVE_ERROR = r.status + ' ' + txt.slice(0, 300);
+      console.error('saveBattle http', r.status, txt.slice(0, 300));
+    } else {
+      LAST_SAVE_ERROR = null;
+    }
   } catch (e) { console.error('saveBattle failed:', e && e.message, e && e.cause); LAST_SAVE_ERROR = String(e && e.message || e) + ' ' + String(e && e.cause || ''); }
 }
 
