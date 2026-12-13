@@ -215,7 +215,7 @@ const server = http.createServer(async (req, res) => {
       const rows = await r.json();
       return json(res, 200, { configured: true, count: Array.isArray(rows) ? rows.length : 0, rows });
     } catch (e) {
-      return json(res, 200, { configured: true, error: String(e && e.message || e) });
+      return json(res, 200, { configured: true, error: String(e && e.message || e), cause: String(e && e.cause || '') });
     }
   }
 
