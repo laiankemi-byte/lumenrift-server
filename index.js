@@ -260,10 +260,17 @@ setInterval(() => {
   for (const room of ROOMS.values()) {
     for (const s of room.seats) {
       if (!s.isAI || s.inBattle || s.hp <= 0 || !s.alive) continue;
-      const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-      const d = dirs[Math.floor(Math.random() * dirs.length)];
-      s.x = Math.max(0, s.x + d[0]);
-      s.y = Math.max(0, s.y + d[1]);
+      // 小概率换地图（NPC 也会在地图之间移动）
+      if (Math.random() < 0.012) {
+        s.mapId = pickMap();
+        const np = randPos();
+        s.x = np.x; s.y = np.y;
+      } else {
+        const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+        const d = dirs[Math.floor(Math.random() * dirs.length)];
+        s.x = Math.max(0, s.x + d[0]);
+        s.y = Math.max(0, s.y + d[1]);
+      }
       sendTo(room, { t: 'pos', seat: s.seat, mapId: s.mapId, x: s.x, y: s.y });
       if (room.started) checkEncounter(s);
     }
