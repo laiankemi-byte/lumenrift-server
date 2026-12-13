@@ -22,6 +22,10 @@ const BOOKS = [
 // ---------- 地图清单 ----------
 function loadMaps() {
   const root = path.join(__dirname, '..', 'data');
+  try {
+    const own = JSON.parse(fs.readFileSync(path.join(__dirname, 'maps.json'), 'utf8'));
+    if (Array.isArray(own) && own.length) return own.map(m => m.id);
+  } catch (e) {}
   const runPath = path.join(__dirname, '..', 'runs', 'run-demo.json');
   try {
     const run = JSON.parse(fs.readFileSync(runPath, 'utf8'));
@@ -88,8 +92,8 @@ function assignBook() {
   return BOOKS[Math.floor(Math.random() * BOOKS.length)];
 }
 
-function spawn(user) {
-  const mapId = MAPS[Math.floor(Math.random() * MAPS.length)];
+function spawn(user, wantMap) {
+  const mapId = (wantMap && MAPS.includes(wantMap)) ? wantMap : MAPS[Math.floor(Math.random() * MAPS.length)];
   return {
     id: user.id, name: user.username, book: assignBook(),
     mapId, x: 3 + Math.floor(Math.random() * 8), y: 3 + Math.floor(Math.random() * 8),
@@ -216,6 +220,7 @@ server.on('upgrade', (req, socket) => {
     return socket.destroy();
   }
   const user = s.user;
+  const wantMap = parseInt(url.searchParams.get('map') || '', 10) || 0;
   const ws = attach(socket, {
     key: req.headers['sec-websocket-key'],
     onMessage(text) {
@@ -238,8 +243,12 @@ server.on('upgrade', (req, socket) => {
 
   let p = PLAYERS.get(user.id);
   if (!p) {
-    p = spawn(user);
+    p = spawn(user, wantMap);
     PLAYERS.set(user.id, p);
+  } else if (wantMap && MAPS.includes(wantMap) && wantMap !== p.mapId) {
+    const oldRoom = ROOMS.get(p.mapId);
+    if (oldRoom) { oldRoom.delete(p); if (!oldRoom.size) ROOMS.delete(p.mapId); }
+    p.mapId = wantMap;
   }
   p.ws = ws;
   if (!ROOMS.has(p.mapId)) ROOMS.set(p.mapId, new Set());
