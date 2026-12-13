@@ -224,8 +224,12 @@ function resolveBattle(room, a, b) {
       if (h.target.hp <= 0) continue;
       const res = applyDamage(h.target, h.dmg);
       events.push({ seat: h.target.seat, dmg: h.dmg, res, hp: h.target.hp });
-      // 锁血只破一次，不结束战斗；HP 归零（且没有 coin 换血机会）才淘汰
-      if (res === 'dead') {
+      // 锁血破了就结束战斗（避免第一场战斗直接因 HP 归零被淘汰），不淘汰、不掉书
+      // HP 归零（且没有 coin 换血机会）才淘汰
+      if (res === 'lockbroken') {
+        loser = h.target; winner = h.target === a ? b : a;
+        reason = 'lock';
+      } else if (res === 'dead') {
         loser = h.target; winner = h.target === a ? b : a;
         reason = 'dead';
       }
@@ -254,11 +258,11 @@ function resolveBattle(room, a, b) {
       s.book = null;              // 魔法书消失
       s.skills = [];
       dropLoot(s);                // 原地只留剩下的 coin
-      if (room) sendTo(room, { t: 'died', seat: s.seat, name: s.name, mapId: s.mapId, x: s.x, y: s.y, coins: 0 });
+      if (room) sendTo(room, { t: 'died', seat: s.seat, name: s.name, mapId: s.mapId, x: s.x, y: s.y });
     } else {
       s.hp = Math.min(s.maxHp, s.hp + 5);
       s.qi = Math.min(100, s.qi + 25);
-      s.lock = true;
+      s.lock = true;              // 每场战斗重新获得一次锁血
       s.revived = false;
     }
     s.inBattle = false;
@@ -322,7 +326,7 @@ function checkEncounter(s) {
 }
 
 function spawnSeat(s) {
-  s.mapId = pickMap();
+  s.mapId = (s.wantMap && MAPS.indexOf(s.wantMap) >= 0) ? s.wantMap : pickMap();
   const p = randPos();
   s.x = p.x; s.y = p.y;
   s.hp = s.maxHp;
@@ -447,6 +451,7 @@ server.on('upgrade', (req, socket) => {
     return socket.destroy();
   }
   const user = s.user;
+  const wantMap = parseInt(url.searchParams.get('map') || '', 10) || 0;
   const room = pickRoom();
   const seat = room.seats.find(x => x.isAI);
   if (!seat) { socket.write('HTTP/1.1 503 Full\r\n\r\n'); return socket.destroy(); }
@@ -457,7 +462,8 @@ server.on('upgrade', (req, socket) => {
   seat.hp = seat.maxHp;
   seat.alive = true;
   seat.coins = 3;
-  seat.mapId = room.prepMap;
+  seat.wantMap = wantMap;
+  seat.mapId = (wantMap && MAPS.indexOf(wantMap) >= 0) ? wantMap : room.prepMap;
   seat.x = room.prepX + (seat.seat % 4);
   seat.y = room.prepY + Math.floor(seat.seat / 4);
   if (room.hostId == null) room.hostId = user.id;
