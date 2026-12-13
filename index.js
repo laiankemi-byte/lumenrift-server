@@ -13,6 +13,7 @@ const USERS = new Map();     // username -> {id, pass, salt}
 const SESSIONS = new Map();  // token -> {user, expires}
 const ROOMS = new Map();     // mapId -> Set<player>
 const PLAYERS = new Map();   // userId -> player
+let LAST_SAVE_ERROR = null;
 
 const BOOKS = [
   '锦书', '山盟', '莫比乌斯', '海市蜃楼', '天女散花', '森罗万象',
@@ -82,7 +83,7 @@ async function saveBattle(row) {
       },
       body: JSON.stringify(row),
     });
-  } catch (e) { console.error('saveBattle failed:', e && e.message, e && e.cause); }
+  } catch (e) { console.error('saveBattle failed:', e && e.message, e && e.cause); LAST_SAVE_ERROR = String(e && e.message || e) + ' ' + String(e && e.cause || ''); }
 }
 
 // ---------- 游戏 ----------
@@ -213,7 +214,7 @@ const server = http.createServer(async (req, res) => {
         headers: { 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY },
       });
       const rows = await r.json();
-      return json(res, 200, { configured: true, count: Array.isArray(rows) ? rows.length : 0, rows });
+      return json(res, 200, { configured: true, count: Array.isArray(rows) ? rows.length : 0, rows, lastSaveError: LAST_SAVE_ERROR });
     } catch (e) {
       return json(res, 200, { configured: true, error: String(e && e.message || e), cause: String(e && e.cause || '') });
     }
