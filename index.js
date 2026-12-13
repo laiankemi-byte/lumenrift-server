@@ -19,10 +19,15 @@ const ROOMS = new Map();
 let NEXT_ROOM = 1;
 let LAST_SAVE_ERROR = null;
 
-const BOOKS = [
-  '锦书', '山盟', '莫比乌斯', '海市蜃楼', '天女散花', '森罗万象',
-  '斗转星移', '枯荣', '绝弦', '回声', '燕返', '忘忧'
-];
+// 12 本魔法书（数据来自游戏工程的 Skills/Items，见 books.json）
+function loadBooks() {
+  try {
+    const arr = JSON.parse(fs.readFileSync(path.join(__dirname, 'books.json'), 'utf8'));
+    if (Array.isArray(arr) && arr.length >= 12) return arr;
+  } catch (e) {}
+  return Array.from({ length: 12 }, (_, i) => ({ book: i + 1, name: '魔法书·' + String(i + 1).padStart(2, '0'), skills: [] }));
+}
+const BOOKS = loadBooks();
 
 // ---------- 地图 ----------
 function loadMaps() {
@@ -63,8 +68,9 @@ const roomOf = (seat) => seat && seat.roomId ? ROOMS.get(seat.roomId) : null;
 // ---------- 房间 ----------
 function makeSeat(id, seatIndex, name, book, isAI, roomId) {
   return {
-    seat: seatIndex, book, isAI, name, userId: null, ws: null, roomId,
-    coins: 3, qi: 100, atk: 4, hp: 10, maxHp: 10,
+    seat: seatIndex, book: book.name, bookIndex: book.book, skills: book.skills || [],
+    isAI, name, userId: null, ws: null, roomId,
+    coins: 3, qi: 100, atk: 4, hp: 20, maxHp: 20, lock: true, revived: false, usedSkills: [],
     mapId: 0, x: 0, y: 0, inBattle: false, alive: true,
   };
 }
@@ -129,93 +135,174 @@ function saveBattle(row) {
   }).catch(e => { LAST_SAVE_ERROR = String(e && e.message || e) + ' ' + String(e && e.cause || ''); });
 }
 
-// ---------- 战斗（按既定规则：RPS 策略 / coin 底注 / HP 10 / 攻击 1dATK / 魔法 1d4） ----------
+// ---------- 战斗（规则：RPS 策略 / HP 20 起始 / 锁 10 血 / 首次归零用 coin 换 5 HP / 无逃跑 / 无经验） ----------
 // 魔法 > 攻击 > 化解 > 魔法；决策相同则双方各自结算。
-function pickAction(seat) {
-  const r = Math.random();
-  if (seat.hp <= 3 && r < 0.30) return 'defend';
-  if (r < 0.45) return 'magic';
-  if (r < 0.80) return 'attack';
-  return 'defend';
-}
+// 锁 10 血：一次伤害若会把 HP 打到 10 以下，HP 停在 10、锁失效、该方当场判负。
+// 首次 HP 归零：coin > 0 则消耗 1 枚换 5 HP（每场一次），否则死亡。
 const BEATS = { magic: 'attack', attack: 'defend', defend: 'magic' };
 
-function damageOf(seat, action) {
-  if (action === 'magic') return roll(4);   // 雷鸣 1d4，作为默认魔法
-  return roll(seat.atk);                    // 攻击 / 化解反击 1dATK
+function rollDice(dice) {
+  let sum = 0;
+  for (let i = 0; i < dice[0]; i++) sum += roll(dice[1]);
+  return sum;
+}
+
+function usableSkills(seat) {
+  return (seat.skills || []).filter(sk => seat.usedSkills.indexOf(sk.id) < 0 && seat.qi >= sk.qi);
+}
+
+function chooseAction(seat) {
+  const skills = usableSkills(seat);
+  const r = Math.random();
+  if (seat.hp <= 12 && r < 0.30) return { kind: 'defend' };
+  if (skills.length && r < 0.70) return { kind: 'skill', skill: skills[Math.floor(Math.random() * skills.length)] };
+  return { kind: 'attack' };
+}
+
+function actionClass(act) { return act.kind === 'skill' ? 'magic' : act.kind; }
+
+function actionDamage(seat, act, counter) {
+  if (act.kind === 'skill') return rollDice(act.skill.dice);
+  return roll(seat.atk);   // 攻击 / 化解反击
+}
+
+// 返回 'ok' | 'lockbroken' | 'dead' | 'revived'
+function applyDamage(target, dmg) {
+  if (target.lock && target.hp > 10 && target.hp - dmg < 10) {
+    target.hp = 10;
+    target.lock = false;
+    return 'lockbroken';
+  }
+  target.hp -= dmg;
+  if (target.hp <= 0) {
+    if (!target.revived && target.coins > 0) {
+      target.coins -= 1;
+      target.revived = true;
+      target.hp = 5;
+      return 'revived';
+    }
+    target.hp = 0;
+    return 'dead';
+  }
+  return 'ok';
 }
 
 function resolveBattle(room, a, b) {
-  // 底注：各押 1 coin
+  // 底注：各押 1 coin（没有奖赏阶段）
   a.coins = Math.max(0, a.coins - 1);
   b.coins = Math.max(0, b.coins - 1);
-  let ah = a.hp, bh = b.hp;
+  a.inBattle = b.inBattle = true;
+  a.lock = b.lock = true;
+  a.revived = b.revived = false;
+  a.usedSkills = []; b.usedSkills = [];
+
   const rounds = [];
-  let fled = null;
-  for (let r = 1; r <= 12 && ah > 0 && bh > 0; r++) {
-    // 第 4 回合起可以逃跑；AI 低血时有概率跑
-    if (r >= 4) {
-      if (a.isAI && a.hp <= 2 && Math.random() < 0.25) { fled = a; break; }
-      if (b.isAI && b.hp <= 2 && Math.random() < 0.25) { fled = b; break; }
+  let winner = null, loser = null, reason = '';
+
+  for (let r = 1; r <= 12; r++) {
+    const aa = chooseAction(a);
+    const ab = chooseAction(b);
+    // 扣炁 / 标记已用
+    for (const [seat, act] of [[a, aa], [b, ab]]) {
+      if (act.kind === 'skill') {
+        seat.qi -= act.skill.qi;
+        seat.usedSkills.push(act.skill.id);
+      }
     }
-    const ca = pickAction(a), cb = pickAction(b);
-    let dmgA = 0, dmgB = 0;   // 打向 a / 打向 b
+    const ca = actionClass(aa), cb = actionClass(ab);
+    const hits = [];   // {target, dmg}
     if (ca === cb) {
-      dmgB += damageOf(a, ca);
-      dmgA += damageOf(b, cb);
+      hits.push({ target: b, dmg: actionDamage(a, aa) });
+      hits.push({ target: a, dmg: actionDamage(b, ab) });
     } else if (BEATS[ca] === cb) {
-      dmgB += damageOf(a, ca);
+      hits.push({ target: b, dmg: actionDamage(a, aa) });
     } else {
-      dmgA += damageOf(b, cb);
+      hits.push({ target: a, dmg: actionDamage(b, ab) });
     }
-    ah = Math.max(0, ah - dmgA);
-    bh = Math.max(0, bh - dmgB);
-    rounds.push({ r, a: ca, b: cb, dmgA, dmgB, ah, bh });
-    if (ah <= 0 || bh <= 0) break;
+    const events = [];
+    for (const h of hits) {
+      if (h.target.hp <= 0) continue;
+      const res = applyDamage(h.target, h.dmg);
+      events.push({ seat: h.target.seat, dmg: h.dmg, res, hp: h.target.hp });
+      if (res === 'lockbroken' || res === 'dead') {
+        loser = h.target; winner = h.target === a ? b : a;
+        reason = res === 'dead' ? 'dead' : 'lock';
+      }
+    }
+    rounds.push({
+      r,
+      a: aa.kind === 'skill' ? aa.skill.name : aa.kind,
+      b: ab.kind === 'skill' ? ab.skill.name : ab.kind,
+      events, hpA: a.hp, hpB: b.hp,
+    });
+    if (winner) break;
   }
-  a.hp = ah; b.hp = bh;
-  a.inBattle = b.inBattle = false;
+  if (!winner) {
+    if (a.hp > b.hp) { winner = a; loser = b; reason = 'hp'; }
+    else if (b.hp > a.hp) { winner = b; loser = a; reason = 'hp'; }
+  }
 
-  let winner = null, refund = 0;
-  if (fled) {
-    winner = fled === a ? b.seat : a.seat;    // 逃跑算平局，底注不退
-    winner = null;
-  } else if (ah <= 0 && bh <= 0) {
-    winner = null;
-  } else if (ah <= 0) {
-    winner = b.seat;
-  } else if (bh <= 0) {
-    winner = a.seat;
-  } else {
-    // 打满回合：按剩余 HP 判，平则平局
-    winner = ah > bh ? a.seat : (bh > ah ? b.seat : null);
-  }
+  if (winner) winner.coins += 2;   // 收下对方押的一枚（净 +1）
 
-  if (winner !== null) {
-    const w = winner === a.seat ? a : b;
-    w.coins += 2;
-    // 胜者收下败者的一枚（世界观），实际就是 +2
-  }
   const deadSeats = [];
   for (const s of [a, b]) {
     if (s.hp <= 0 || s.coins <= 0) {
       s.alive = false;
+      s.hp = 0;
       deadSeats.push(s.seat);
+      // 死在战斗里：coin 已押注，不产生地图遗产
     } else {
-      s.hp = Math.min(s.maxHp, s.hp + 5);   // 战后回 5
+      s.hp = Math.min(s.maxHp, s.hp + 5);
       s.qi = Math.min(100, s.qi + 25);
+      s.lock = true;
+      s.revived = false;
     }
+    s.inBattle = false;
   }
+
   const result = {
     t: 'battle',
-    a: { seat: a.seat, name: a.name, isAI: a.isAI, hp: a.hp, coins: a.coins },
-    b: { seat: b.seat, name: b.name, isAI: b.isAI, hp: b.hp, coins: b.coins },
-    winner, dead: deadSeats, fled: fled ? fled.seat : null,
+    a: { seat: a.seat, name: a.name, isAI: a.isAI, hp: a.hp, coins: a.coins, book: a.book },
+    b: { seat: b.seat, name: b.name, isAI: b.isAI, hp: b.hp, coins: b.coins, book: b.book },
+    winner: winner ? winner.seat : null,
+    dead: deadSeats,
+    reason,
     rounds,
   };
   sendTo(room, result);
   saveBattle({ run_id: null, a: a.userId, b: b.userId, result, created_at: new Date().toISOString() });
 }
+
+// ---------- 遗产：非战斗状态死亡时原地留下 coin ----------
+const LOOTS = [];
+
+function dropLoot(seat) {
+  if (seat.coins > 0) {
+    LOOTS.push({ mapId: seat.mapId, x: seat.x, y: seat.y, coins: seat.coins, from: seat.name });
+    seat.coins = 0;
+  }
+}
+
+function dieOutsideBattle(seat) {
+  seat.alive = false;
+  seat.hp = 0;
+  dropLoot(seat);
+  const room = roomOf(seat);
+  if (room) sendTo(room, { t: 'died', seat: seat.seat, name: seat.name, mapId: seat.mapId, x: seat.x, y: seat.y });
+}
+
+function pickupLoot(seat) {
+  for (let i = LOOTS.length - 1; i >= 0; i--) {
+    const l = LOOTS[i];
+    if (l.mapId === seat.mapId && Math.abs(l.x - seat.x) + Math.abs(l.y - seat.y) <= 1) {
+      seat.coins += l.coins;
+      LOOTS.splice(i, 1);
+      const room = roomOf(seat);
+      if (room) sendTo(room, { t: 'loot', seat: seat.seat, coins: l.coins, from: l.from });
+    }
+  }
+}
+
 
 function checkEncounter(s) {
   if (!s || s.inBattle || s.hp <= 0 || !s.alive) return;
@@ -233,6 +320,9 @@ function spawnSeat(s) {
   const p = randPos();
   s.x = p.x; s.y = p.y;
   s.hp = s.maxHp;
+  s.lock = true;
+  s.revived = false;
+  s.usedSkills = [];
   s.inBattle = false;
   s.alive = true;
 }
@@ -252,6 +342,7 @@ function moveSeat(s, x, y) {
   if (dx > 2 || dy > 2 || x < 0 || y < 0) return;
   s.x = x; s.y = y;
   sendTo(room, { t: 'pos', seat: s.seat, mapId: s.mapId, x, y }, s);
+  pickupLoot(s);
   if (room.started) checkEncounter(s);
 }
 
