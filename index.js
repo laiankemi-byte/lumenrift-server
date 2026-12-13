@@ -1,6 +1,7 @@
 // Lumenrift 联机服务器（零依赖）
-// 12 个座位 = 12 本书：AI 先占位，真实玩家进来顶替 AI；
-// 第一个真实玩家成为房主，由房主决定开局；开局后全员随机降生到 100 张图里。
+// 规则依据：lumenrift_work/设计-世界与战斗.md（回合 3 起、RPS 策略、coin 底注、HP 10、炁 100）
+// 12 座 = 12 本书：AI 先占位，真人顶替；第一个真人房主决定开局；
+// 开局前所有人都在「准备房间」，房主开局后各自随机降生到本局 100 张图里。
 const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -11,34 +12,30 @@ const PORT = process.env.PORT || 8080;
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || '';
 
-const USERS = new Map();      // username -> {id, pass, salt}
-const SESSIONS = new Map();   // token -> {user, expires}
-const PLAYERS = new Map();    // userId -> seat
-const ROOMS = new Map();      // roomId -> room
+const USERS = new Map();
+const SESSIONS = new Map();
+const PLAYERS = new Map();   // userId -> seat
+const ROOMS = new Map();
 let NEXT_ROOM = 1;
 let LAST_SAVE_ERROR = null;
-const roomOf = (seat) => seat && seat.roomId ? ROOMS.get(seat.roomId) : null;
 
 const BOOKS = [
   '锦书', '山盟', '莫比乌斯', '海市蜃楼', '天女散花', '森罗万象',
   '斗转星移', '枯荣', '绝弦', '回声', '燕返', '忘忧'
 ];
 
-// ---------- 地图清单 ----------
+// ---------- 地图 ----------
 function loadMaps() {
   try {
     const own = JSON.parse(fs.readFileSync(path.join(__dirname, 'maps.json'), 'utf8'));
     if (Array.isArray(own) && own.length) return own.map(m => m.id);
   } catch (e) {}
-  try {
-    const run = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'runs', 'run-demo.json'), 'utf8'));
-    return run.maps.map(m => m.id);
-  } catch (e) {}
   return Array.from({ length: 45 }, (_, i) => i + 1);
 }
 const MAPS = loadMaps();
+const pickMap = () => MAPS[Math.floor(Math.random() * MAPS.length)];
+const randPos = () => ({ x: 3 + Math.floor(Math.random() * 8), y: 3 + Math.floor(Math.random() * 8) });
 
-// ---------- 工具 ----------
 function hashPass(pass, salt) { return crypto.scryptSync(pass, salt, 32).toString('hex'); }
 function newToken() { return crypto.randomBytes(24).toString('hex'); }
 function json(res, code, obj) {
@@ -60,36 +57,45 @@ function auth(req) {
   if (!s || s.expires < Date.now()) return null;
   return s.user;
 }
-function roll(n) { return 1 + Math.floor(Math.random() * n); }
+const roll = (n) => 1 + Math.floor(Math.random() * n);
+const roomOf = (seat) => seat && seat.roomId ? ROOMS.get(seat.roomId) : null;
 
 // ---------- 房间 ----------
+function makeSeat(id, seatIndex, name, book, isAI, roomId) {
+  return {
+    seat: seatIndex, book, isAI, name, userId: null, ws: null, roomId,
+    coins: 3, qi: 100, atk: 4, hp: 10, maxHp: 10,
+    mapId: 0, x: 0, y: 0, inBattle: false, alive: true,
+  };
+}
+
 function createRoom() {
   const id = NEXT_ROOM++;
+  const prepMap = pickMap();
+  const prep = randPos();
   const seats = [];
   for (let i = 0; i < 12; i++) {
-    seats.push({
-      seat: i, book: BOOKS[i], isAI: true, name: '旅人' + (i + 1), userId: null,
-      ws: null, mapId: 0, x: 0, y: 0, hp: 100, inBattle: false, roomId: id,
-    });
+    const s = makeSeat('ai-' + id + '-' + i, i, '旅人' + (i + 1), BOOKS[i], true, id);
+    s.mapId = prepMap;
+    s.x = prep.x + (i % 4);
+    s.y = prep.y + Math.floor(i / 4);
+    seats.push(s);
   }
-  const room = { id, seats, hostId: null, started: false };
+  const room = { id, seats, hostId: null, started: false, prepMap, prepX: prep.x, prepY: prep.y };
   ROOMS.set(id, room);
   return room;
 }
 
 function roomStats(room) {
   const real = room.seats.filter(s => !s.isAI).length;
-  const ai = 12 - real;
-  return { id: room.id, real, ai, started: room.started, hostId: room.hostId };
+  return { id: room.id, real, ai: 12 - real, started: room.started, hostId: room.hostId, prepMap: room.prepMap };
 }
 
-// 匹配：进真实玩家最多的、还有 AI 位可顶替的房间
 function pickRoom() {
   let best = null;
   for (const room of ROOMS.values()) {
     if (room.started) continue;
-    const hasAISeat = room.seats.some(s => s.isAI);
-    if (!hasAISeat) continue;
+    if (!room.seats.some(s => s.isAI)) continue;
     const real = room.seats.filter(s => !s.isAI).length;
     if (!best || real > best.real) best = { room, real };
   }
@@ -97,14 +103,14 @@ function pickRoom() {
 }
 
 function seatForJson(s) {
-  return { seat: s.seat, userId: s.userId, name: s.name, book: s.book, isAI: s.isAI, hp: s.hp, mapId: s.mapId, x: s.x, y: s.y };
+  return {
+    seat: s.seat, userId: s.userId, name: s.name, book: s.book, isAI: s.isAI,
+    hp: s.hp, maxHp: s.maxHp, coins: s.coins, mapId: s.mapId, x: s.x, y: s.y, alive: s.alive,
+  };
 }
 function roster(room) { return room.seats.map(seatForJson); }
-
 function sendTo(room, msg, exceptSeat) {
-  for (const s of room.seats) {
-    if (s !== exceptSeat && s.ws) s.ws.send(msg);
-  }
+  for (const s of room.seats) if (s !== exceptSeat && s.ws) s.ws.send(msg);
 }
 
 // ---------- 持久化 ----------
@@ -113,110 +119,156 @@ function saveBattle(row) {
   fetch(SUPABASE_URL + '/rest/v1/battles', {
     method: 'POST',
     headers: {
-      'apikey': SUPABASE_KEY,
-      'Authorization': 'Bearer ' + SUPABASE_KEY,
-      'Content-Type': 'application/json',
-      'Prefer': 'return=minimal',
+      'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY,
+      'Content-Type': 'application/json', 'Prefer': 'return=minimal',
     },
     body: JSON.stringify(row),
   }).then(async (r) => {
-    if (!r.ok) {
-      const txt = await r.text();
-      LAST_SAVE_ERROR = r.status + ' ' + txt.slice(0, 300);
-      console.error('saveBattle http', r.status, txt.slice(0, 300));
-    } else {
-      LAST_SAVE_ERROR = null;
-    }
-  }).catch(e => {
-    LAST_SAVE_ERROR = String(e && e.message || e) + ' ' + String(e && e.cause || '');
-    console.error('saveBattle failed:', e && e.message, e && e.cause);
-  });
+    if (!r.ok) { const txt = await r.text(); LAST_SAVE_ERROR = r.status + ' ' + txt.slice(0, 300); }
+    else LAST_SAVE_ERROR = null;
+  }).catch(e => { LAST_SAVE_ERROR = String(e && e.message || e) + ' ' + String(e && e.cause || ''); });
 }
 
-// ---------- 开局 ----------
+// ---------- 战斗（按既定规则：RPS 策略 / coin 底注 / HP 10 / 攻击 1dATK / 魔法 1d4） ----------
+// 魔法 > 攻击 > 化解 > 魔法；决策相同则双方各自结算。
+function pickAction(seat) {
+  const r = Math.random();
+  if (seat.hp <= 3 && r < 0.30) return 'defend';
+  if (r < 0.45) return 'magic';
+  if (r < 0.80) return 'attack';
+  return 'defend';
+}
+const BEATS = { magic: 'attack', attack: 'defend', defend: 'magic' };
+
+function damageOf(seat, action) {
+  if (action === 'magic') return roll(4);   // 雷鸣 1d4，作为默认魔法
+  return roll(seat.atk);                    // 攻击 / 化解反击 1dATK
+}
+
+function resolveBattle(room, a, b) {
+  // 底注：各押 1 coin
+  a.coins = Math.max(0, a.coins - 1);
+  b.coins = Math.max(0, b.coins - 1);
+  let ah = a.hp, bh = b.hp;
+  const rounds = [];
+  let fled = null;
+  for (let r = 1; r <= 12 && ah > 0 && bh > 0; r++) {
+    // 第 4 回合起可以逃跑；AI 低血时有概率跑
+    if (r >= 4) {
+      if (a.isAI && a.hp <= 2 && Math.random() < 0.25) { fled = a; break; }
+      if (b.isAI && b.hp <= 2 && Math.random() < 0.25) { fled = b; break; }
+    }
+    const ca = pickAction(a), cb = pickAction(b);
+    let dmgA = 0, dmgB = 0;   // 打向 a / 打向 b
+    if (ca === cb) {
+      dmgB += damageOf(a, ca);
+      dmgA += damageOf(b, cb);
+    } else if (BEATS[ca] === cb) {
+      dmgB += damageOf(a, ca);
+    } else {
+      dmgA += damageOf(b, cb);
+    }
+    ah = Math.max(0, ah - dmgA);
+    bh = Math.max(0, bh - dmgB);
+    rounds.push({ r, a: ca, b: cb, dmgA, dmgB, ah, bh });
+    if (ah <= 0 || bh <= 0) break;
+  }
+  a.hp = ah; b.hp = bh;
+  a.inBattle = b.inBattle = false;
+
+  let winner = null, refund = 0;
+  if (fled) {
+    winner = fled === a ? b.seat : a.seat;    // 逃跑算平局，底注不退
+    winner = null;
+  } else if (ah <= 0 && bh <= 0) {
+    winner = null;
+  } else if (ah <= 0) {
+    winner = b.seat;
+  } else if (bh <= 0) {
+    winner = a.seat;
+  } else {
+    // 打满回合：按剩余 HP 判，平则平局
+    winner = ah > bh ? a.seat : (bh > ah ? b.seat : null);
+  }
+
+  if (winner !== null) {
+    const w = winner === a.seat ? a : b;
+    w.coins += 2;
+    // 胜者收下败者的一枚（世界观），实际就是 +2
+  }
+  const deadSeats = [];
+  for (const s of [a, b]) {
+    if (s.hp <= 0 || s.coins <= 0) {
+      s.alive = false;
+      deadSeats.push(s.seat);
+    } else {
+      s.hp = Math.min(s.maxHp, s.hp + 5);   // 战后回 5
+      s.qi = Math.min(100, s.qi + 25);
+    }
+  }
+  const result = {
+    t: 'battle',
+    a: { seat: a.seat, name: a.name, isAI: a.isAI, hp: a.hp, coins: a.coins },
+    b: { seat: b.seat, name: b.name, isAI: b.isAI, hp: b.hp, coins: b.coins },
+    winner, dead: deadSeats, fled: fled ? fled.seat : null,
+    rounds,
+  };
+  sendTo(room, result);
+  saveBattle({ run_id: null, a: a.userId, b: b.userId, result, created_at: new Date().toISOString() });
+}
+
+function checkEncounter(s) {
+  if (!s || s.inBattle || s.hp <= 0 || !s.alive) return;
+  const room = roomOf(s);
+  if (!room || !room.started) return;
+  for (const o of room.seats) {
+    if (o === s || o.inBattle || o.hp <= 0 || !o.alive) continue;
+    if (o.mapId !== s.mapId) continue;
+    if (Math.abs(o.x - s.x) + Math.abs(o.y - s.y) <= 2) { resolveBattle(room, s, o); return; }
+  }
+}
+
 function spawnSeat(s) {
-  s.mapId = (s.wantMap && MAPS.includes(s.wantMap)) ? s.wantMap : MAPS[Math.floor(Math.random() * MAPS.length)];
-  s.x = 3 + Math.floor(Math.random() * 8);
-  s.y = 3 + Math.floor(Math.random() * 8);
-  s.hp = 100;
+  s.mapId = pickMap();
+  const p = randPos();
+  s.x = p.x; s.y = p.y;
+  s.hp = s.maxHp;
   s.inBattle = false;
+  s.alive = true;
 }
 
 function startRoom(room) {
   if (room.started) return;
   room.started = true;
   for (const s of room.seats) spawnSeat(s);
-  for (const s of room.seats) {
-    if (s.isAI) { s.name = s.name; }
-  }
   sendTo(room, { t: 'started', roomId: room.id, roster: roster(room) });
 }
 
-// ---------- 移动与遭遇 ----------
 function moveSeat(s, x, y) {
-  if (!s || s.inBattle || s.hp <= 0) return;
+  if (!s || s.inBattle || s.hp <= 0 || !s.alive) return;
   const room = roomOf(s);
-  if (!room || !room.started) return;
+  if (!room) return;
   const dx = Math.abs(x - s.x), dy = Math.abs(y - s.y);
   if (dx > 2 || dy > 2 || x < 0 || y < 0) return;
   s.x = x; s.y = y;
   sendTo(room, { t: 'pos', seat: s.seat, mapId: s.mapId, x, y }, s);
-  checkEncounter(s);
+  if (room.started) checkEncounter(s);
 }
 
-function checkEncounter(s) {
-  if (!s || s.inBattle || s.hp <= 0) return;
-  const room = roomOf(s);
-  if (!room || !room.started) return;
-  for (const o of room.seats) {
-    if (o === s || o.inBattle || o.hp <= 0) continue;
-    if (o.mapId !== s.mapId) continue;
-    if (o.isAI && s.isAI) continue;                 // AI 不互打，免得刷屏
-    if (Math.abs(o.x - s.x) + Math.abs(o.y - s.y) <= 2) { startBattle(room, s, o); return; }
-  }
-}
-
-function startBattle(room, a, b) {
-  a.inBattle = b.inBattle = true;
-  const rounds = [];
-  let ah = a.hp, bh = b.hp;
-  for (let i = 0; i < 3 && ah > 0 && bh > 0; i++) {
-    const ar = roll(100) + Math.floor(ah / 5);
-    const br = roll(100) + Math.floor(bh / 5);
-    const win = ar >= br ? a : b;
-    const dmg = roll(18) + 4;
-    if (win === a) bh = Math.max(0, bh - dmg); else ah = Math.max(0, ah - dmg);
-    rounds.push({ a: ar, b: br, dmg, to: win.seat });
-  }
-  a.hp = ah; b.hp = bh;
-  a.inBattle = b.inBattle = false;
-  const result = {
-    t: 'battle',
-    a: { seat: a.seat, name: a.name, book: a.book, isAI: a.isAI, hp: a.hp },
-    b: { seat: b.seat, name: b.name, book: b.book, isAI: b.isAI, hp: b.hp },
-    rounds,
-    winner: ah > bh ? a.seat : (bh > ah ? b.seat : null),
-    dead: [a.hp <= 0 ? a.seat : null, b.hp <= 0 ? b.seat : null].filter(v => v !== null),
-  };
-  sendTo(room, result);
-  saveBattle({ run_id: null, a: a.userId, b: b.userId || null, result, created_at: new Date().toISOString() });
-}
-
-// ---------- AI 行动 ----------
+// ---------- AI：一直在慢速走动（和人差不多的一步一步） ----------
 setInterval(() => {
   for (const room of ROOMS.values()) {
-    if (!room.started) continue;
     for (const s of room.seats) {
-      if (!s.isAI || s.inBattle || s.hp <= 0) continue;
+      if (!s.isAI || s.inBattle || s.hp <= 0 || !s.alive) continue;
       const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
       const d = dirs[Math.floor(Math.random() * dirs.length)];
       s.x = Math.max(0, s.x + d[0]);
       s.y = Math.max(0, s.y + d[1]);
       sendTo(room, { t: 'pos', seat: s.seat, mapId: s.mapId, x: s.x, y: s.y });
-      checkEncounter(s);
+      if (room.started) checkEncounter(s);
     }
   }
-}, 5000);
+}, 650);
 
 // ---------- HTTP ----------
 const server = http.createServer(async (req, res) => {
@@ -231,14 +283,11 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
 
   if (url.pathname === '/healthz') {
-    const rooms = [...ROOMS.values()].map(roomStats);
-    return json(res, 200, { ok: true, players: [...PLAYERS.values()].filter(s => !s.isAI).length, rooms: ROOMS.size, detail: rooms });
+    return json(res, 200, { ok: true, players: [...PLAYERS.values()].filter(s => !s.isAI).length, rooms: ROOMS.size, detail: [...ROOMS.values()].map(roomStats) });
   }
-
   if (url.pathname === '/api/rooms') {
     return json(res, 200, { rooms: [...ROOMS.values()].map(roomStats) });
   }
-
   if (url.pathname === '/api/register' && req.method === 'POST') {
     const { username, password } = await readBody(req);
     if (!username || !password) return json(res, 400, { error: 'need username & password' });
@@ -249,7 +298,6 @@ const server = http.createServer(async (req, res) => {
     USERS.set(username, { id: USERS.size + 1, pass: hashPass(password, salt), salt });
     return json(res, 200, { ok: true });
   }
-
   if (url.pathname === '/api/login' && req.method === 'POST') {
     const { username, password } = await readBody(req);
     const u = USERS.get(username);
@@ -258,13 +306,11 @@ const server = http.createServer(async (req, res) => {
     SESSIONS.set(token, { user: { id: u.id, username }, expires: Date.now() + 7 * 864e5 });
     return json(res, 200, { ok: true, token, user: { id: u.id, username } });
   }
-
   if (url.pathname === '/api/me') {
     const user = auth(req);
     if (!user) return json(res, 401, { error: 'unauthorized' });
     return json(res, 200, { user });
   }
-
   if (url.pathname === '/api/battles') {
     if (url.searchParams.get('key') !== (process.env.DEBUG_KEY || 'lumenrift-debug')) {
       return json(res, 401, { error: 'unauthorized' });
@@ -280,12 +326,10 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { configured: true, error: String(e && e.message || e), cause: String(e && e.cause || '') });
     }
   }
-
   if (url.pathname === '/') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     return res.end('Lumenrift server\n');
   }
-
   json(res, 404, { error: 'not found' });
 });
 
@@ -299,17 +343,19 @@ server.on('upgrade', (req, socket) => {
     return socket.destroy();
   }
   const user = s.user;
-  const wantMap = parseInt(url.searchParams.get('map') || '', 10) || 0;
   const room = pickRoom();
-  const seat = room.seats.find(x => x.isAI) || room.seats.find(x => x.isAI == false && !x.ws);
+  const seat = room.seats.find(x => x.isAI);
   if (!seat) { socket.write('HTTP/1.1 503 Full\r\n\r\n'); return socket.destroy(); }
 
-  // 顶替 AI 座位，书沿用这个座位
   seat.isAI = false;
   seat.userId = user.id;
   seat.name = user.username;
-  seat.hp = 100;
-  seat.wantMap = wantMap;
+  seat.hp = seat.maxHp;
+  seat.alive = true;
+  seat.coins = 3;
+  seat.mapId = room.prepMap;
+  seat.x = room.prepX + (seat.seat % 4);
+  seat.y = room.prepY + Math.floor(seat.seat / 4);
   if (room.hostId == null) room.hostId = user.id;
 
   const ws = attach(socket, {
@@ -330,28 +376,28 @@ server.on('upgrade', (req, socket) => {
       if (!cur) return;
       const r = roomOf(cur);
       if (r) {
-        // 座位退回 AI
         cur.isAI = true;
         cur.userId = null;
         cur.name = '旅人' + (cur.seat + 1);
         cur.ws = null;
-        cur.hp = 100;
-        cur.inBattle = false;
+        cur.hp = cur.maxHp;
+        cur.alive = true;
+        cur.coins = 3;
+        cur.mapId = r.prepMap;
+        cur.x = r.prepX + (cur.seat % 4);
+        cur.y = r.prepY + Math.floor(cur.seat / 4);
         if (r.hostId === user.id) {
           const nextHost = r.seats.find(x => !x.isAI);
           r.hostId = nextHost ? nextHost.userId : null;
         }
-        sendTo(r, { t: 'leave', seat: cur.seat, name: cur.name });
         sendTo(r, { t: 'roster', roomId: r.id, hostId: r.hostId, roster: roster(r) });
-        if (r.seats.every(x => x.isAI)) { ROOMS.delete(r.id); }
+        if (r.seats.every(x => x.isAI)) ROOMS.delete(r.id);
       }
       PLAYERS.delete(user.id);
     },
   });
 
-  const existing = PLAYERS.get(user.id);
-  if (existing) { PLAYERS.delete(user.id); }
-
+  if (PLAYERS.has(user.id)) PLAYERS.delete(user.id);
   seat.ws = ws;
   PLAYERS.set(user.id, seat);
 
@@ -360,10 +406,10 @@ server.on('upgrade', (req, socket) => {
     roomId: room.id,
     host: room.hostId === user.id,
     started: room.started,
-    you: { seat: seat.seat, name: seat.name, book: seat.book, mapId: seat.mapId, x: seat.x, y: seat.y, hp: seat.hp },
+    prepMap: room.prepMap,
+    you: { seat: seat.seat, name: seat.name, book: seat.book, mapId: seat.mapId, x: seat.x, y: seat.y, hp: seat.hp, coins: seat.coins },
     roster: roster(room),
   });
-  sendTo(room, { t: 'join', seat: seat.seat, name: seat.name, book: seat.book, isAI: false }, seat);
   sendTo(room, { t: 'roster', roomId: room.id, hostId: room.hostId, roster: roster(room) }, seat);
 });
 
