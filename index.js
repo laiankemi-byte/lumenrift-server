@@ -202,6 +202,23 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { user });
   }
 
+  // 调试：读最近的对局（带 key 才返回）
+  if (url.pathname === '/api/battles') {
+    if (url.searchParams.get('key') !== (process.env.DEBUG_KEY || 'lumenrift-debug')) {
+      return json(res, 401, { error: 'unauthorized' });
+    }
+    if (!SUPABASE_URL || !SUPABASE_KEY) return json(res, 200, { configured: false, rows: [] });
+    try {
+      const r = await fetch(SUPABASE_URL + '/rest/v1/battles?select=id,a,b,result,created_at&order=created_at.desc&limit=5', {
+        headers: { 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY },
+      });
+      const rows = await r.json();
+      return json(res, 200, { configured: true, count: Array.isArray(rows) ? rows.length : 0, rows });
+    } catch (e) {
+      return json(res, 200, { configured: true, error: String(e && e.message || e) });
+    }
+  }
+
   if (url.pathname === '/') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     return res.end('Lumenrift server\n');
