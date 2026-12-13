@@ -192,8 +192,7 @@ function resolveBattle(room, a, b) {
   a.coins = Math.max(0, a.coins - 1);
   b.coins = Math.max(0, b.coins - 1);
   a.inBattle = b.inBattle = true;
-  a.lock = b.lock = true;
-  a.revived = b.revived = false;
+  a.revived = b.revived = false;   // 换血每场一次；锁只有开局那一次，破了就永远没有
   a.usedSkills = []; b.usedSkills = [];
 
   const rounds = [];
@@ -262,7 +261,6 @@ function resolveBattle(room, a, b) {
     } else {
       s.hp = Math.min(s.maxHp, s.hp + 5);
       s.qi = Math.min(100, s.qi + 25);
-      s.lock = true;              // 每场战斗重新获得一次锁血
       s.revived = false;
     }
     s.inBattle = false;
@@ -330,7 +328,6 @@ function spawnSeat(s) {
   const p = randPos();
   s.x = p.x; s.y = p.y;
   s.hp = s.maxHp;
-  s.lock = true;
   s.revived = false;
   s.usedSkills = [];
   s.inBattle = false;
