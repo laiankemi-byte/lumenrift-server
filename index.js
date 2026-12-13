@@ -82,7 +82,7 @@ async function saveBattle(row) {
       },
       body: JSON.stringify(row),
     });
-  } catch (e) {}
+  } catch (e) { console.error('saveBattle failed:', e && e.message, e && e.cause); }
 }
 
 // ---------- 游戏 ----------
@@ -276,6 +276,7 @@ server.on('upgrade', (req, socket) => {
     others: [...ROOMS.get(p.mapId)].filter(o => o !== p).map(o => ({ id: o.id, name: o.name, book: o.book, x: o.x, y: o.y, hp: o.hp })),
   });
   broadcast(p.mapId, { t: 'join', id: p.id, name: p.name, book: p.book, x: p.x, y: p.y }, p);
+  checkEncounter(p);
 });
 
 server.listen(PORT, () => {
