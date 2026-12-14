@@ -37,6 +37,16 @@ function loadJson(name, fallback) {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, name), 'utf8')); } catch (e) { return fallback; }
 }
 const BOOKS = loadJson('books.json', []);
+const EDGES = loadJson('edges.json', []);
+const HIDDEN = loadJson('hidden.json', { variantHidden: [], palaceHidden: [] });
+const ADJ = new Map();
+for (const e of EDGES) {
+  const a = e[0], b = e[1];
+  if (!ADJ.has(a)) ADJ.set(a, []);
+  if (!ADJ.has(b)) ADJ.set(b, []);
+  ADJ.get(a).push(b); ADJ.get(b).push(a);
+}
+
 const MAPS = (loadJson('maps.json', []) || []).map(m => m.id);
 const pickMap = () => MAPS[Math.floor(Math.random() * MAPS.length)];
 const randPos = () => ({ x: 3 + Math.floor(Math.random() * 8), y: 3 + Math.floor(Math.random() * 8) });
@@ -184,7 +194,9 @@ function checkEncounter(s) {
   }
 }
 
-// ---------- 战斗 ----------
+// 战斗核心：策略（暗选）→ 对策（公开）→ 结算；RPS / 锁血一次 / coin 换血 / 技能按设计文档
+const BEATS = { magic: 'attack', attack: 'defend', defend: 'magic' };
+
 function battleSkillList(seat) {
   return (seat.skills || []).filter(sk => seat.usedSkills.indexOf(sk.id) < 0 && seat.qi >= sk.qi);
 }
@@ -194,10 +206,9 @@ function battleStart(room, a, b) {
   const st = {
     id: NEXT_BATTLE++, room, a, b, round: 0, over: false,
     choices: {}, timer: null,
-    mods: {
-      [a.seat]: { atk: 0, weaken: 0, shield: 0 },
-      [b.seat]: { atk: 0, weaken: 0, shield: 0 },
-    },
+    mods: { [a.seat]: mkMod(), [b.seat]: mkMod() },
+    flags: { [a.seat]: {}, [b.seat]: {} },
+    init: { [a.seat]: { hp: a.hp, qi: a.qi, maxHp: a.maxHp }, [b.seat]: { hp: b.hp, qi: b.qi, maxHp: b.maxHp } },
   };
   a.inBattle = b.inBattle = true;
   a.usedSkills = []; b.usedSkills = [];
@@ -209,63 +220,54 @@ function battleStart(room, a, b) {
   if (b.userId) USER_BATTLE.set(b.userId, st.id);
   for (const [self, foe] of [[a, b], [b, a]]) {
     if (!self.isAI && self.ws) {
-      self.ws.send({
-        t: 'battleStart', battleId: st.id,
-        you: sideJson(self), foe: sideJson(foe),
-        skills: battleSkillList(self),
-      });
+      self.ws.send({ t: 'battleStart', battleId: st.id, you: sideJson(self), foe: sideJson(foe), skills: battleSkillList(self) });
     }
   }
-  log({ event: 'battle_start', a: a.seat, b: b.seat, aAI: a.isAI, bAI: b.isAI });
+  log({ event: 'battle_start', a: a.seat, b: b.seat });
   nextRound(st);
 }
+
+function mkMod() { return { atk: 0, weaken: 0, shield: 0, boostNext: 1, skip: 0, nehan: 0, yanfan: 0, jiutian: 0, mountain: 0, rewind: 0 }; }
 
 function sideJson(s) {
   return { seat: s.seat, name: s.name, hp: s.hp, maxHp: s.maxHp, coins: s.coins, qi: s.qi, book: s.book, isAI: s.isAI };
 }
 
-const AI_KINDS = ['attack', 'defend', 'skill'];
 function aiChoose(st, self, foe) {
   const skills = battleSkillList(self);
   const r = Math.random();
   if (self.hp <= 6 && r < 0.45) return { kind: 'defend' };
-  if (skills.length && r < 0.72) {
-    const sk = skills[Math.floor(Math.random() * skills.length)];
-    return { kind: 'skill', skillId: sk.id };
-  }
+  if (skills.length && r < 0.72) return { kind: 'skill', skillId: skills[Math.floor(Math.random() * skills.length)].id };
   return { kind: 'attack' };
 }
 
 function nextRound(st) {
   if (st.over) return;
   st.round++;
+  // 回合开始：超载/加速残留、跳过回合、涅槃、九天
+  for (const seat of [st.a, st.b]) {
+    const m = st.mods[seat.seat];
+    if (m.skip > 0) { m.skip--; st.flags[seat.seat].skipped = true; } else st.flags[seat.seat].skipped = false;
+    if (m.nehan > 0) { st.flags[seat.seat].nehan = true; m.nehan--; } else st.flags[seat.seat].nehan = false;
+    if (m.boostNext > 1) { m.atk += 0; }
+  }
   st.choices = {};
   for (const seat of [st.a, st.b]) {
-    if (seat.isAI) {
-      st.choices[seat.seat] = aiChoose(st, seat, seat === st.a ? st.b : st.a);
-    } else if (seat.ws) {
-      seat.ws.send({
-        t: 'choose', battleId: st.id, round: st.round,
-        you: sideJson(seat), foe: sideJson(seat === st.a ? st.b : st.a),
-        skills: battleSkillList(seat),
-      });
-    } else {
-      st.choices[seat.seat] = { kind: 'attack' };
-    }
+    if (st.flags[seat.seat].skipped) { st.choices[seat.seat] = { kind: 'skip' }; continue; }
+    if (seat.isAI) st.choices[seat.seat] = aiChoose(st, seat, seat === st.a ? st.b : st.a);
+    else if (seat.ws) seat.ws.send({ t: 'choose', battleId: st.id, round: st.round, you: sideJson(seat), foe: sideJson(seat === st.a ? st.b : st.a), skills: battleSkillList(seat) });
+    else st.choices[seat.seat] = { kind: 'attack' };
   }
   if (Object.keys(st.choices).length === 2) return resolveRound(st);
   clearTimeout(st.timer);
   st.timer = setTimeout(() => {
-    for (const seat of [st.a, st.b]) {
-      if (!st.choices[seat.seat]) st.choices[seat.seat] = seat.isAI ? aiChoose(st, seat, seat === st.a ? st.b : st.a) : { kind: 'attack' };
-    }
+    for (const seat of [st.a, st.b]) if (!st.choices[seat.seat]) st.choices[seat.seat] = { kind: 'attack' };
     resolveRound(st);
   }, 12000);
 }
 
 function battleAction(st, seat, choice) {
-  const foe = seat === st.a ? st.b : st.a;
-  if (!choice || !choice.kind) choice = { kind: 'attack' };
+  if (!choice || !choice.kind || choice.kind === 'skip') return { kind: 'skip' };
   if (choice.kind === 'skill') {
     const sk = (seat.skills || []).find(x => x.id === choice.skillId);
     if (!sk || seat.usedSkills.indexOf(sk.id) >= 0 || seat.qi < sk.qi) return { kind: 'attack' };
@@ -276,41 +278,158 @@ function battleAction(st, seat, choice) {
   if (choice.kind === 'defend') return { kind: 'defend' };
   return { kind: 'attack' };
 }
-
-const BEATS = { magic: 'attack', attack: 'defend', defend: 'magic' };
 function klass(act) { return act.kind === 'skill' ? 'magic' : act.kind; }
 
-function actionDamage(st, seat, act) {
-  const mod = st.mods[seat.seat];
+function baseDamage(st, seat, act) {
+  const m = st.mods[seat.seat];
   let dmg;
   if (act.kind === 'skill') dmg = rollDice(act.skill.dice);
-  else dmg = roll(seat.atk + mod.atk);
-  if (act.kind === 'skill' && act.skill.id === 43) dmg = roll(100);   // 天女散花
-  if (act.kind === 'skill' && act.skill.id === 50) dmg = roll(5) + roll(5); // 鬼火
-  if (act.kind === 'skill' && act.skill.id === 51) dmg = roll(5) + roll(5); // 落英缤纷
-  dmg = Math.max(0, dmg - mod.weaken);
-  return dmg;
+  else dmg = roll(Math.max(1, seat.atk + m.atk));
+  return Math.max(0, dmg * (m.boostNext || 1) - m.weaken);
 }
 
-function dealDamage(st, target, dmg) {
-  const mod = st.mods[target.seat];
-  if (mod.shield > 0) {
-    const absorb = Math.min(mod.shield, dmg);
-    mod.shield -= absorb;
-    dmg -= absorb;
+// 所有技能的特殊效果：返回 {events:[], dmgToFoe, healSelf...} 直接改状态，由 resolveRound 施加伤害
+function skillEffect(st, self, foe, sk, ctx) {
+  const m = st.mods[self.seat], fm = st.mods[foe.seat], fl = st.flags[self.seat];
+  const id = sk.id;
+  const ev = [];
+  switch (id) {
+    case 2: case 3: case 5: break;                       // 纯骰子伤害
+    case 4: m.boostNext = 2; ev.push(self.name + '蓄势'); break;                 // 一闪
+    case 6: self.hp = Math.min(self.maxHp, self.hp + roll(2)); foe.poison += 2; break; // 寄生
+    case 7: {                                            // 同命：交换剩余炁
+      const t = Math.floor((self.qi + foe.qi) / 2);
+      self.qi = t; foe.qi = t; break;
+    }
+    case 8: {                                            // 觉醒
+      self.maxHp = Math.max(5, self.maxHp - roll(2));
+      foe.maxHp = Math.max(5, foe.maxHp - roll(2));
+      self.hp = Math.min(self.maxHp, self.hp + roll(2)); break;
+    }
+    case 9: fl.reviveOnce = true; break;                 // 死者苏生
+    case 10: fl.echo = true; break;                      // 回声（复制对方行动，见 resolveRound）
+    case 11: self.hp = Math.max(0, self.hp - roll(2)); break; // 溶解反噬
+    case 12: {                                           // 分身
+      m.shield += Math.ceil(self.hp / 2);
+      self.hp = Math.max(1, Math.floor(self.hp / 2));
+      self.qi = Math.floor(self.qi / 2);
+      ev.push('分身出现'); break;
+    }
+    case 13: {                                           // 海市蜃楼：回档
+      self.hp = st.init[self.seat].hp; self.qi = st.init[self.seat].qi;
+      foe.hp = st.init[foe.seat].hp; foe.qi = st.init[foe.seat].qi;
+      self.usedSkills = []; foe.usedSkills = [];
+      m.boostNext = 1; st.round = 0; break;
+    }
+    case 14: fm.weaken += roll(4); break;                // 绝弦：封技能（简化为削弱）
+    case 15: m.yanfan = 1; break;                        // 折射
+    case 16: {                                           // 噪声
+      const r = roll(50);
+      if (r === 1) self.hp = 0;
+      else if (r === 2) foe.hp = Math.min(foe.maxHp, foe.hp + 100);
+      else if (r === 3) self.maxHp += 25;
+      else if (r === 50) ctx.scramble = true;
+      else if (r % 2 === 0) m.shield += r;
+      else m.atk += r;
+      break;
+    }
+    case 17: {                                           // 不协和音
+      let total = 0, x;
+      do { x = roll(7); total += x; } while (x === 7 && total < 200);
+      ctx.bonusDamage = (ctx.bonusDamage || 0) + total;
+      break;
+    }
+    case 24: fm.atk -= roll(3); break;                   // 扬沙
+    case 25: fm.skip += 1; break;                        // 不眠
+    case 26: m.nehan = 1; break;                         // 涅槃
+    case 27: fm.weaken += roll(5); m.atk += roll(5); break; // 无法无天
+    case 28: {                                           // 烟幕
+      if (roll(100) >= roll(20)) fm.skip += 1; break;
+    }
+    case 29: fm.atk = Math.floor(fm.atk / 2); break;     // 嚎叫
+    case 30: fl.ghost = true; break;                     // 怨念
+    case 31: ctx.bonusDamage = (ctx.bonusDamage || 0) + rollDice([10, 3]); break; // 背水一战
+    case 32: m.atk += roll(3); break;                    // 滑翔
+    case 33: ctx.bonusDamage = (ctx.bonusDamage || 0) + roll(3); break; // 望月
+    case 34: fm.skip += 0; break;                        // 不哭（无逃跑机制）
+    case 35: {                                           // 莫比乌斯：抢技能
+      const pool = (foe.skills || []).filter(s => self.skills.indexOf(s) < 0);
+      if (pool.length) {
+        const stolen = pool[Math.floor(Math.random() * pool.length)];
+        self.skills.push(stolen);
+        foe.skills = foe.skills.filter(s => s.id !== stolen.id);
+        ev.push('夺走' + stolen.name);
+      }
+      break;
+    }
+    case 36: m.weaken += roll(3); self.poison = 0; break; // 忘忧
+    case 37: m.mountain = 1; break;                      // 山盟
+    case 38: self.hp = Math.max(0, self.hp - (roll(5) + roll(5))); foe.poison += roll(5) + roll(5); break; // 锦书
+    case 39: {                                           // 森罗万象
+      self.hp = Math.min(self.maxHp, self.hp + rollDice([roll(5), roll(5)]));
+      foe.hp = Math.max(0, foe.hp - rollDice([roll(5), roll(5)]));
+      break;
+    }
+    case 40: m.atk += roll(3); break;                    // 加速
+    case 41: m.shield += roll(25); break;                // 假面
+    case 42: m.atk += roll(50); m.boostNext = 2; break;  // 超载
+    case 43: ctx.bonusDamage = (ctx.bonusDamage || 0) + roll(100); break; // 天女散花
+    case 44: foe.poison += roll(25); break;              // 祈愿
+    case 45: {                                           // 枯荣
+      self.maxHp = Math.max(5, self.maxHp - roll(2));
+      foe.maxHp = Math.max(5, foe.maxHp + roll(2));
+      break;
+    }
+    case 46: m.jiutian = 9; break;                       // 九天
+    case 47: {                                           // 斗转星移
+      const hp = self.hp, qi = self.qi, atk = self.atk, sk = self.skills;
+      self.hp = foe.hp; self.qi = foe.qi; self.atk = foe.atk; self.skills = foe.skills;
+      foe.hp = hp; foe.qi = qi; foe.atk = atk; foe.skills = sk;
+      break;
+    }
+    case 48: ctx.bonusDamage = (ctx.bonusDamage || 0) + rollDice([5, 2]); break; // 地动
+    case 49: fl.breaking = (fl.breaking || 0) + 1; ctx.bonusDamage = (ctx.bonusDamage || 0) + (fl.breaking > 1 ? rollDice([3, 3]) : 0); break; // 破天
+    case 50: {                                           // 共鸣
+      const x = roll(9), y = roll(9), z = roll(9);
+      if (x === y && y === z) { ctx.specialWin = true; }
+      else if (x === y || y === z || x === z) { foe.qi = 0; }
+      break;
+    }
+    case 51: fm.skip += roll(9); break;                  // 天罗地网
+    case 52: self.hp = Math.min(self.maxHp, self.hp + roll(4)); break; // 百川
+    case 53: m.yanfan = 6; break;                        // 燕返（简化：连续 6 回合追加）
+    case 54: ctx.bonusDamage = (ctx.bonusDamage || 0) + roll(5) + roll(5); break;
+    case 55: ctx.bonusDamage = (ctx.bonusDamage || 0) + roll(5) + roll(5); break;
+    default: break;
+  }
+  return ev;
+}
+
+function dealDamage(st, target, dmg, fromSkill) {
+  const m = st.mods[target.seat], fl = st.flags[target.seat];
+  if (dmg <= 0) return { res: 'none', hp: target.hp };
+  if (m.shield > 0) {
+    const a = Math.min(m.shield, dmg); m.shield -= a; dmg -= a;
     if (dmg <= 0) return { res: 'shield', hp: target.hp };
   }
-  if (target.lock && target.hp - dmg < 10) {
-    target.hp = 10;
-    target.lock = false;
-    return { res: 'lock', hp: 10 };
+  if (m.mountain && !fromSkill) {           // 山盟：我们受到的直接伤害转给对手
+    dmg = 0;
   }
+  if (fl.nehan) {                           // 涅槃：伤害变回复
+    target.hp = Math.min(target.maxHp, target.hp + dmg);
+    target.qi = Math.min(100, target.qi + dmg);
+    return { res: 'heal', hp: target.hp };
+  }
+  if (target.lock && target.hp - dmg < 10) { target.hp = 10; target.lock = false; return { res: 'lock', hp: 10 }; }
   target.hp -= dmg;
   if (target.hp <= 0) {
+    if (st.flags[target.seat].reviveOnce) {
+      st.flags[target.seat].reviveOnce = false;
+      target.hp = roll(5);
+      return { res: 'revive', hp: target.hp };
+    }
     if (!target.revived && target.coins > 0) {
-      target.coins -= 1;
-      target.revived = true;
-      target.hp = 5;
+      target.coins -= 1; target.revived = true; target.hp = 5;
       return { res: 'revive', hp: 5 };
     }
     target.hp = 0;
@@ -319,55 +438,57 @@ function dealDamage(st, target, dmg) {
   return { res: 'hit', hp: target.hp };
 }
 
-// 技能附加效果（按设计文档的常见条目）
-function skillEffects(st, self, foe, sk, events) {
-  if (!sk) return;
-  const id = sk.id;
-  if (id === 6) { self.hp = Math.min(self.maxHp, self.hp + roll(2)); foe.poison += 1; }        // 寄生
-  else if (id === 11) { self.hp = Math.max(0, self.hp - roll(2)); }                            // 溶解反噬
-  else if (id === 36) { st.mods[self.seat].weaken += roll(3); self.poison = 0; }               // 忘忧
-  else if (id === 38) { self.hp = Math.max(0, self.hp - (roll(5) + roll(5))); foe.poison += roll(5) + roll(5); } // 锦书
-  else if (id === 39) {                                                                        // 森罗万象
-    self.hp = Math.min(self.maxHp, self.hp + rollDice([roll(5), roll(5)]));
-    foe.hp = Math.max(0, foe.hp - rollDice([roll(5), roll(5)]));
-  } else if (id === 41) { st.mods[self.seat].shield += roll(25); }                             // 假面
-  else if (id === 42) { st.mods[self.seat].atk += roll(50); }                                  // 超载
-  else if (id === 44) { foe.poison += roll(25); }                                              // 祈愿
-  else if (id === 48) { self.hp = Math.min(self.maxHp, self.hp + roll(4)); }                   // 百川
-  else if (id === 24) { st.mods[foe.seat].atk -= roll(3); }                                    // 扬沙
-}
-
 function resolveRound(st) {
   if (st.over) return;
   clearTimeout(st.timer);
   const A = st.a, B = st.b;
-  const actA = battleAction(st, A, st.choices[A.seat]);
-  const actB = battleAction(st, B, st.choices[B.seat]);
+  let actA = battleAction(st, A, st.choices[A.seat]);
+  let actB = battleAction(st, B, st.choices[B.seat]);
+  if (st.flags[A.seat].echo && actB.kind !== 'skip') { actA = actB; st.flags[A.seat].echo = false; }
+  if (st.flags[B.seat].echo && actA.kind !== 'skip') { actB = actA; st.flags[B.seat].echo = false; }
   const cA = klass(actA), cB = klass(actB);
+  const ctxA = {}, ctxB = {};
   const hits = [];
   if (cA === cB) {
-    hits.push({ t: B, dmg: actionDamage(st, A, actA), by: A, act: actA });
-    hits.push({ t: A, dmg: actionDamage(st, B, actB), by: B, act: actB });
+    hits.push({ t: B, dmg: baseDamage(st, A, actA), by: A, act: actA, ctx: ctxA });
+    hits.push({ t: A, dmg: baseDamage(st, B, actB), by: B, act: actB, ctx: ctxB });
   } else if (BEATS[cA] === cB) {
-    hits.push({ t: B, dmg: actionDamage(st, A, actA), by: A, act: actA });
+    hits.push({ t: B, dmg: baseDamage(st, A, actA), by: A, act: actA, ctx: ctxA });
   } else {
-    hits.push({ t: A, dmg: actionDamage(st, B, actB), by: B, act: actB });
+    hits.push({ t: A, dmg: baseDamage(st, B, actB), by: B, act: actB, ctx: ctxB });
+  }
+  // 技能自身效果（含追加伤害）
+  const extra = [];
+  for (const [self, foe, act, ctx] of [[A, B, actA, ctxA], [B, A, actB, ctxB]]) {
+    if (act.kind === 'skill') {
+      const ev = skillEffect(st, self, foe, act.skill, ctx);
+      if (ctx.bonusDamage) extra.push({ target: foe, dmg: ctx.bonusDamage, by: self });
+      if (ctx.specialWin) return endBattle(st, foe);
+    }
   }
   const events = [];
   let over = false, loser = null;
-  for (const h of hits) {
+  const all = hits.concat(extra.map(e => ({ t: e.target, dmg: e.dmg, by: e.by, act: null, ctx: {} })));
+  for (const h of all) {
     if (h.t.hp <= 0) continue;
-    const r = dealDamage(st, h.t, h.dmg);
+    const r = dealDamage(st, h.t, h.dmg, false);
     events.push({ seat: h.t.seat, dmg: h.dmg, res: r.res, hp: h.t.hp });
-    // 技能附加
-    skillEffects(st, h.by, h.t, h.act.kind === 'skill' ? h.act.skill : null, events);
-    if (r.res === 'dead') { over = true; loser = h.t; }
-    else if (r.res === 'lock') { over = true; loser = h.t; }
+    if (r.res === 'lock' || r.res === 'dead') { over = true; loser = h.t; }
   }
-  // 自身技能附加（非伤害类）
-  if (actA.kind === 'skill') skillEffects(st, A, B, actA.skill, events);
-  if (actB.kind === 'skill') skillEffects(st, B, A, actB.skill, events);
-
+  // 山盟：把对手造成的直接伤害转回来（简化：山盟方每次受击后对手吃等量）
+  for (const seat of [A, B]) {
+    if (st.mods[seat.seat].mountain && st.flags[seat.seat].mountainHit) {
+      // 已在 dealDamage 置零，这里不追加
+    }
+  }
+  // 九天：HP 归零改用炁
+  for (const seat of [A, B]) {
+    if (st.mods[seat.seat].jiutian > 0) {
+      if (seat.hp <= 0) { seat.hp = Math.min(seat.maxHp, seat.qi); seat.qi = 0; }
+      st.mods[seat.seat].jiutian--;
+      if (st.mods[seat.seat].jiutian === 0) { /* 到期 */ }
+    }
+  }
   const payload = {
     t: 'battleRound', battleId: st.id, round: st.round,
     a: sideJson(A), b: sideJson(B),
@@ -376,7 +497,6 @@ function resolveRound(st) {
     events,
   };
   for (const s of [A, B]) if (!s.isAI && s.ws) s.ws.send(payload);
-
   if (over) return endBattle(st, loser);
   if (st.round >= 20) return endBattle(st, A.hp > B.hp ? B : (B.hp > A.hp ? A : null));
   nextRound(st);
@@ -394,33 +514,27 @@ function endBattle(st, loser) {
     s.inBattle = false;
     if (s.hp <= 0) {
       s.alive = false;
-      s.book = null;
-      s.skills = [];
+      s.book = null; s.skills = [];
       deadSeats.push(s.seat);
       dropLoot(s);
-      const room = st.room;
-      if (room) sendTo(room, { t: 'died', seat: s.seat, name: s.name, mapId: s.mapId, x: s.x, y: s.y });
+      if (st.room) sendTo(st.room, { t: 'died', seat: s.seat, name: s.name, mapId: s.mapId, x: s.x, y: s.y });
     } else {
       s.hp = Math.min(s.maxHp, s.hp + 5);
       s.qi = Math.min(100, s.qi + 25);
     }
+    st.mods[s.seat] = mkMod();
+    st.flags[s.seat] = {};
   }
-  const result = {
-    t: 'battleEnd', battleId: st.id,
-    a: sideJson(A), b: sideJson(B),
-    winner: winner ? winner.seat : null,
-    dead: deadSeats,
-    round: st.round,
-  };
+  const result = { t: 'battleEnd', battleId: st.id, a: sideJson(A), b: sideJson(B), winner: winner ? winner.seat : null, dead: deadSeats, round: st.round };
   for (const s of [A, B]) if (!s.isAI && s.ws) s.ws.send(result);
-  const room = st.room;
-  if (room) sendTo(room, { t: 'roster', roomId: room.id, hostId: room.hostId, roster: roster(room) });
+  if (st.room) sendTo(st.room, { t: 'roster', roomId: st.room.id, hostId: st.room.hostId, roster: roster(st.room) });
   BATTLES.delete(st.id);
   if (A.userId) USER_BATTLE.delete(A.userId);
   if (B.userId) USER_BATTLE.delete(B.userId);
   log({ event: 'battle_end', winner: winner ? winner.seat : null, dead: deadSeats, rounds: st.round });
   saveBattle({ run_id: null, a: A.userId, b: B.userId, result, created_at: new Date().toISOString() });
 }
+
 
 function saveBattle(row) {
   if (!SUPABASE_URL || !SUPABASE_KEY) return;
@@ -432,13 +546,69 @@ function saveBattle(row) {
     },
     body: JSON.stringify(row),
   }).then(async r => {
-    if (!r.ok) { LAST_SAVE_ERROR = r.status + ' ' + (await r.text()).slice(0, 200); }
+    if (!r.ok) LAST_SAVE_ERROR = r.status + ' ' + (await r.text()).slice(0, 200);
     else LAST_SAVE_ERROR = null;
   }).catch(e => { LAST_SAVE_ERROR = String(e && e.message || e); });
 }
+
 const startBattle = battleStart;
 
+
 // ---------- 移动 ----------
+// ---------- 传送门 / 隐藏区域 ----------
+function rngFor(seed) { let s = seed >>> 0; return function() { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+const PORTAL_CACHE = new Map();
+function portalOf(mapId) {
+  if (PORTAL_CACHE.has(mapId)) return PORTAL_CACHE.get(mapId);
+  const g = geo.grid(mapId);
+  let cell = null;
+  if (g) {
+    const rnd = rngFor(mapId * 7919 + 13);
+    for (let i = 0; i < 120; i++) {
+      const x = Math.floor(rnd() * g.w), y = Math.floor(rnd() * g.h);
+      if (g.pass[y * g.w + x] === 1) { cell = { x, y }; break; }
+    }
+  }
+  if (!cell) cell = { x: 4, y: 4 };
+  const p = { x: cell.x, y: cell.y, boss: mapId % 10 === 0 };
+  PORTAL_CACHE.set(mapId, p);
+  return p;
+}
+function randomPassable(mapId) {
+  const g = geo.grid(mapId);
+  if (g) {
+    for (let i = 0; i < 120; i++) {
+      const x = Math.floor(Math.random() * g.w), y = Math.floor(Math.random() * g.h);
+      if (g.pass[y * g.w + x] === 1) return { x, y };
+    }
+  }
+  return { x: 4, y: 4 };
+}
+function teleportSeat(seat, targetMap) {
+  const pos = randomPassable(targetMap);
+  seat.mapId = targetMap;
+  seat.x = pos.x; seat.y = pos.y;
+  if (seat.ws) seat.ws.send({ t: 'teleport', mapId: targetMap, x: pos.x, y: pos.y });
+  const room = roomOf(seat);
+  if (room) sendTo(room, { t: 'pos', seat: seat.seat, mapId: targetMap, x: seat.x, y: seat.y, dir: seat.dir }, seat);
+  log({ event: 'teleport', seat: seat.seat, to: targetMap });
+}
+function checkPortal(seat) {
+  const p = portalOf(seat.mapId);
+  if (seat.x !== p.x || seat.y !== p.y) return false;
+  let target = null;
+  if (p.boss) {
+    const pool = (HIDDEN.palaceHidden || []).concat(HIDDEN.variantHidden || []);
+    target = pool.length ? pool[Math.floor(Math.random() * pool.length)] : null;
+  } else {
+    const adj = ADJ.get(seat.mapId);
+    target = adj && adj.length ? adj[Math.floor(Math.random() * adj.length)] : null;
+  }
+  if (!target) target = pickMap();
+  teleportSeat(seat, target);
+  return true;
+}
+
 function moveSeat(s, x, y, dir) {
   if (!s || s.inBattle || !s.alive || s.hp <= 0) return;
   const room = roomOf(s);
@@ -452,6 +622,7 @@ function moveSeat(s, x, y, dir) {
   sendTo(room, { t: 'pos', seat: s.seat, mapId: s.mapId, x, y, dir: s.dir }, s);
   pickupLoot(s);
   tickPoison(s);
+  if (checkPortal(s)) return;
   if (room.started && s.alive) checkEncounter(s);
 }
 
@@ -486,6 +657,30 @@ function aiStep(room, s) {
     return;
   }
   const targets = room.seats.filter(o => o !== s && o.alive && o.hp > 0 && o.mapId === s.mapId);
+  // 低血 AI 有逃跑意图：远离同图目标
+  if (s.hp <= 5 && targets.length && Math.random() < 0.5) {
+    const t0 = targets[0];
+    const dx = Math.sign(s.x - t0.x), dy = Math.sign(s.y - t0.y);
+    const flee = [];
+    for (const d of [[dx,0],[0,dy],[-dx,0],[0,-dy]]) {
+      if ((d[0]||d[1]) && geo.passable(s.mapId, s.x+d[0], s.y+d[1])) flee.push(d);
+    }
+    if (flee.length) {
+      const d = flee[Math.floor(Math.random()*flee.length)];
+      s.dir = d[1]===1?2:d[1]===-1?8:d[0]===1?6:4;
+      s.x += d[0]; s.y += d[1];
+      sendTo(room, { t: 'pos', seat: s.seat, mapId: s.mapId, x: s.x, y: s.y, dir: s.dir });
+      pickupLoot(s); tickPoison(s);
+      if (checkPortal(s)) return;
+      if (room.started && s.alive) checkEncounter(s);
+      return;
+    }
+  }
+  // 组队：偶尔跟着同阵营的另一个 AI 走
+  if (s.hp > 8 && Math.random() < 0.25) {
+    const ally = room.seats.find(o => o !== s && o.isAI && o.alive && o.hp > 8 && o.mapId === s.mapId);
+    if (ally) { targets.push(ally); }
+  }
   let tx = null, ty = null;
   if (targets.length) {
     const nearest = targets.sort((p, q) => (Math.abs(p.x - s.x) + Math.abs(p.y - s.y)) - (Math.abs(q.x - s.x) + Math.abs(q.y - s.y)))[0];
@@ -516,6 +711,7 @@ function aiStep(room, s) {
   sendTo(room, { t: 'pos', seat: s.seat, mapId: s.mapId, x: s.x, y: s.y, dir: s.dir });
   pickupLoot(s);
   tickPoison(s);
+  if (checkPortal(s)) return;
   if (room.started && s.alive) checkEncounter(s);
 }
 
