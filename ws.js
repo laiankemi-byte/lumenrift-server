@@ -64,7 +64,7 @@ function attach(socket, handlers) {
       if (opcode === 0x8) { handlers.onClose(); return; }
       if (opcode === 0x9) { socket.write(encodeFrame('', 0xA)); continue; }
       if (opcode === 0x1) {
-        try { handlers.onMessage(payload.toString('utf8')); } catch (e) {}
+        try { handlers.onMessage(payload.toString('utf8')); } catch (e) { console.error('ws handler error:', e && e.stack || e); }
       }
     }
   });
