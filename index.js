@@ -745,11 +745,13 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/rooms') return json(res, 200, { rooms: [...ROOMS.values()].map(roomStats) });
 
   if (url.pathname === '/api/register' && req.method === 'POST') {
-    const { username, password } = await readBody(req);
-    if (!username || !password) return json(res, 400, { error: 'need username & password' });
-    if (!/^[\u4e00-\u9fa5A-Za-z0-9_]{3,16}$/.test(username)) return json(res, 400, { error: 'bad username' });
-    if (password.length < 6) return json(res, 400, { error: 'password too short' });
-    if (USERS.has(username)) return json(res, 409, { error: 'exists' });
+    const body = await readBody(req);
+    const username = String(body.username || '').trim();
+    const password = String(body.password || '');
+    if (!username || !password) return json(res, 400, { error: '名字和密码都要填' });
+    if (!/^[\u4e00-\u9fa5A-Za-z0-9_]{2,16}$/.test(username)) return json(res, 400, { error: '名字要 2–16 个字，只能用中文、字母、数字、下划线' });
+    if (password.length < 6) return json(res, 400, { error: '密码至少 6 位' });
+    if (USERS.has(username)) return json(res, 409, { error: '这个名字已经有人用了' });
     const salt = crypto.randomBytes(16).toString('hex');
     const passHash = hashPass(password, salt);
     try {
@@ -767,7 +769,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/login' && req.method === 'POST') {
-    const { username, password } = await readBody(req);
+    const body = await readBody(req);
+    const username = String(body.username || '').trim();
+    const password = String(body.password || '');
+    if (!username || !password) return json(res, 400, { error: '名字和密码都要填' });
     let u = USERS.get(username);
     if (!u && db.configured()) {
       try {
@@ -775,7 +780,7 @@ const server = http.createServer(async (req, res) => {
         if (row) { u = { id: row.id, pass: row.pass_hash, salt: row.salt }; USERS.set(username, u); }
       } catch (e) {}
     }
-    if (!u || u.pass !== hashPass(password, u.salt)) return json(res, 401, { error: 'bad login' });
+    if (!u || u.pass !== hashPass(password, u.salt)) return json(res, 401, { error: '名字或密码不对' });
     if (db.configured()) db.touchLogin(u.id);
     const token = newToken();
     SESSIONS.set(token, { user: { id: u.id, username }, expires: Date.now() + 7 * 864e5 });
