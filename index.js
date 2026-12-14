@@ -12,6 +12,7 @@ const PORT = process.env.PORT || 8080;
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || '';
 const LOGTAIL = process.env.LOGTAIL_SOURCE_TOKEN || '';
+const LOGTAIL_HOST = process.env.LOGTAIL_HOST || 'in.logs.betterstack.com';
 
 const USERS = new Map();
 const SESSIONS = new Map();
@@ -25,7 +26,7 @@ let LAST_SAVE_ERROR = null;
 
 function log(obj) {
   if (!LOGTAIL) return;
-  fetch('https://in.logs.betterstack.com', {
+  fetch('https://' + LOGTAIL_HOST, {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + LOGTAIL, 'Content-Type': 'application/json' },
     body: JSON.stringify(Object.assign({ dt: new Date().toISOString(), service: 'lumenrift-server' }, obj)),
@@ -901,4 +902,7 @@ server.on('upgrade', (req, socket) => {
   log({ event: 'join', user: user.username, room: room.id, seat: seat.seat });
 });
 
-server.listen(PORT, () => console.log('listening on ' + PORT + ', maps=' + MAPS.length + ', books=' + BOOKS.length));
+server.listen(PORT, () => {
+  console.log('listening on ' + PORT + ', maps=' + MAPS.length + ', books=' + BOOKS.length);
+  log({ event: 'boot', maps: MAPS.length, books: BOOKS.length });
+});
