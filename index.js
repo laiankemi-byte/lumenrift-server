@@ -55,7 +55,24 @@ const roll = n => 1 + Math.floor(Math.random() * n);
 const roomOf = s => s && s.roomId ? ROOMS.get(s.roomId) : null;
 
 function hashPass(pass, salt) { return crypto.scryptSync(pass, salt, 32).toString('hex'); }
-function newToken() { return crypto.randomBytes(24).toString('hex'); }
+const TOKEN_SECRET = process.env.TOKEN_SECRET || 'lumenrift-dev-secret-2026';
+function signToken(user) {
+  const data = Buffer.from(user.id + ':' + user.username + ':' + (Date.now() + 7 * 864e5)).toString('base64url');
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
+  return data + '.' + sig;
+}
+function verifyToken(token) {
+  if (!token || token.indexOf('.') < 0) return null;
+  const parts = token.split('.');
+  const data = parts[0], sig = parts[1];
+  const expect = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
+  if (sig !== expect) return null;
+  const raw = Buffer.from(data, 'base64url').toString();
+  const bits = raw.split(':');
+  const until = Number(bits[2]);
+  if (!until || until < Date.now()) return null;
+  return { id: Number(bits[0]), username: bits[1] };
+}
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
@@ -70,8 +87,7 @@ function readBody(req) {
 }
 function auth(req) {
   const h = req.headers.authorization || '';
-  const s = SESSIONS.get(h.replace(/^Bearer /, ''));
-  return s && s.expires > Date.now() ? s.user : null;
+  return verifyToken(h.replace(/^Bearer /, ''));
 }
 
 // ---------- 座位 ----------
@@ -782,8 +798,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (!u || u.pass !== hashPass(password, u.salt)) return json(res, 401, { error: '名字或密码不对' });
     if (db.configured()) db.touchLogin(u.id);
-    const token = newToken();
-    SESSIONS.set(token, { user: { id: u.id, username }, expires: Date.now() + 7 * 864e5 });
+    const token = signToken({ id: u.id, username });
     return json(res, 200, { ok: true, token, user: { id: u.id, username } });
   }
 
@@ -818,12 +833,11 @@ const server = http.createServer(async (req, res) => {
 server.on('upgrade', (req, socket) => {
   const url = new URL(req.url, 'http://x');
   const token = url.searchParams.get('token') || '';
-  const sess = SESSIONS.get(token);
-  if (!sess || sess.expires < Date.now()) {
+  const user = verifyToken(token);
+  if (!user) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     return socket.destroy();
   }
-  const user = sess.user;
   const wantMap = parseInt(url.searchParams.get('map') || '', 10) || 0;
   const room = pickRoom();
   const seat = room.seats.find(x => x.isAI);
